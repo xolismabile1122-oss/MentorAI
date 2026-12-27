@@ -16,7 +16,104 @@ GEMINI_API_KEY=os.environ.get("GEMINI_API_KEY","")
 GEMINI_MODEL=os.environ.get("GEMINI_MODEL","gemini-2.5-flash")
 # NEON_DATABASE_URL keyin qo'shiladi, hozir kerak emas
 
-USERS={}  # vaqtincha xotirada, keyin Neon PostgreSQL ga o'tadi
+USERS={}  # kesh; Neon ulansa baza asosiy bo'ladi
+
+# ---------- NEON POSTGRESQL (ixtiyoriy: URL bo'lsa ishlaydi) ----------
+NEON_URL=os.environ.get("NEON_DATABASE_URL","")
+Session=None
+if NEON_URL:
+    from sqlalchemy import BigInteger, String, Integer, Text, DateTime, func, select, delete
+    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+    from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+    from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+    _url=NEON_URL.replace("postgresql://","postgresql+asyncpg://").replace("sslmode=require","ssl=require")
+    if "ssl=require" not in _url: _url+=("&" if "?" in _url else "?")+"ssl=require"
+    engine=create_async_engine(_url,pool_pre_ping=True,connect_args={"statement_cache_size":0})
+    Session=async_sessionmaker(engine,expire_on_commit=False)
+    class Base(DeclarativeBase): pass
+    class DBUser(Base):
+        __tablename__="users"
+        id:Mapped[int]=mapped_column(primary_key=True)
+        telegram_id:Mapped[int]=mapped_column(BigInteger,unique=True,index=True)
+        username:Mapped[str|None]=mapped_column(String(64))
+        full_name:Mapped[str|None]=mapped_column(String(255))
+        language:Mapped[str]=mapped_column(String(10),default="uz")
+        subscription_type:Mapped[str]=mapped_column(String(20),default="free")
+        created_at=mapped_column(DateTime(timezone=True),server_default=func.now())
+        updated_at=mapped_column(DateTime(timezone=True),server_default=func.now(),onupdate=func.now())
+    class DBProfile(Base):
+        __tablename__="user_profiles"
+        id:Mapped[int]=mapped_column(primary_key=True)
+        user_id:Mapped[int]=mapped_column(index=True,unique=True)
+        current_level:Mapped[str|None]=mapped_column(String(10))
+        learning_goal:Mapped[str|None]=mapped_column(String(100))
+        profile_json:Mapped[dict]=mapped_column(JSONB,default=dict)
+    class DBProgress(Base):
+        __tablename__="user_progress"
+        id:Mapped[int]=mapped_column(primary_key=True)
+        user_id:Mapped[int]=mapped_column(index=True,unique=True)
+        xp:Mapped[int]=mapped_column(Integer,default=0)
+        learned_words:Mapped[int]=mapped_column(Integer,default=0)
+        completed_lessons:Mapped[int]=mapped_column(Integer,default=0)
+        tests_done:Mapped[int]=mapped_column(Integer,default=0)
+        current_streak:Mapped[int]=mapped_column(Integer,default=0)
+        last_activity=mapped_column(DateTime(timezone=True),server_default=func.now(),onupdate=func.now())
+    class DBMessage(Base):
+        __tablename__="ai_messages"
+        id:Mapped[int]=mapped_column(primary_key=True)
+        user_id:Mapped[int]=mapped_column(index=True)
+        role:Mapped[str]=mapped_column(String(20))
+        message:Mapped[str]=mapped_column(Text)
+        created_at=mapped_column(DateTime(timezone=True),server_default=func.now())
+
+async def db_init():
+    if Session:
+        async with engine.begin() as c: await c.run_sync(Base.metadata.create_all)
+        logging.info("Neon ulandi, jadvallar tayyor")
+
+async def load_user(uid):
+    if uid in USERS or not Session: return
+    try:
+        async with Session() as s:
+            u=(await s.execute(select(DBUser).where(DBUser.telegram_id==uid))).scalar_one_or_none()
+            if not u: return
+            prof=(await s.execute(select(DBProfile).where(DBProfile.user_id==u.id))).scalar_one_or_none()
+            prog=(await s.execute(select(DBProgress).where(DBProgress.user_id==u.id))).scalar_one_or_none()
+            msgs=(await s.execute(select(DBMessage).where(DBMessage.user_id==u.id).order_by(DBMessage.id.desc()).limit(10))).scalars().all()
+            USERS[uid]={"profile":prof.profile_json if prof else {},"xp":prog.xp if prog else 0,
+                        "words":prog.learned_words if prog else 0,"lessons":prog.completed_lessons if prog else 0,
+                        "tests":prog.tests_done if prog else 0,
+                        "history":[(m.role,m.message) for m in reversed(msgs)]}
+    except Exception as e: logging.exception(e)
+
+async def persist(uid,username=None,full_name=None,new_messages=None):
+    if not Session or uid not in USERS: return
+    u=USERS[uid]; prof=u.get("profile",{})
+    try:
+        async with Session() as s:
+            stmt=pg_insert(DBUser).values(telegram_id=uid,username=username,full_name=full_name).on_conflict_do_update(
+                index_elements=["telegram_id"],set_={"username":username or DBUser.username,"full_name":full_name or DBUser.full_name}).returning(DBUser.id)
+            db_id=(await s.execute(stmt)).scalar_one()
+            await s.execute(pg_insert(DBProfile).values(user_id=db_id,current_level=prof.get("level"),learning_goal=prof.get("goal"),profile_json=prof)
+                .on_conflict_do_update(index_elements=["user_id"],set_={"current_level":prof.get("level"),"learning_goal":prof.get("goal"),"profile_json":prof}))
+            await s.execute(pg_insert(DBProgress).values(user_id=db_id,xp=u["xp"],learned_words=u["words"],completed_lessons=u["lessons"],tests_done=u["tests"])
+                .on_conflict_do_update(index_elements=["user_id"],set_={"xp":u["xp"],"learned_words":u["words"],"completed_lessons":u["lessons"],"tests_done":u["tests"]}))
+            for role,text in (new_messages or []):
+                s.add(DBMessage(user_id=db_id,role=role,message=text))
+            await s.commit()
+    except Exception as e: logging.exception(e)
+
+async def delete_user_db(uid):
+    if not Session: return
+    try:
+        async with Session() as s:
+            u=(await s.execute(select(DBUser).where(DBUser.telegram_id==uid))).scalar_one_or_none()
+            if u:
+                for model in (DBProfile,DBProgress,DBMessage):
+                    await s.execute(delete(model).where(model.user_id==u.id))
+                await s.execute(delete(DBUser).where(DBUser.id==u.id)); await s.commit()
+    except Exception as e: logging.exception(e)
+
 
 QUESTIONS=[
  ("name","Isming nima?",None),
@@ -57,6 +154,7 @@ async def ask(message_or_cb,state,idx):
 async def finish(msg,state,user_id):
     data=await state.get_data(); answers=data.get("answers",{})
     USERS[user_id]={"profile":answers,"xp":10,"history":[],"words":0,"lessons":0,"tests":0}
+    await persist(user_id)
     await state.clear()
     await msg.answer(f"✅ Tayyor, {answers.get('name','')}!\n\nDaraja: {answers.get('level')}\nMaqsad: {answers.get('goal')}\nKuniga: {answers.get('time')}\n\nEndi menyudan tanla 👇",reply_markup=menu())
 
@@ -66,28 +164,22 @@ async def gemini(system,prompt,history=None):
     for role,text in (history or [])[-10:]:
         contents.append({"role":role,"parts":[{"text":text}]})
     contents.append({"role":"user","parts":[{"text":prompt}]})
-    models=list(dict.fromkeys([GEMINI_MODEL,"gemini-2.5-flash","gemini-2.0-flash","gemini-flash-latest"]))
-    last=""
-    for model in models:
-        url=f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            async with httpx.AsyncClient(timeout=60) as c:
-                r=await c.post(url,headers={"x-goog-api-key":GEMINI_API_KEY,"Content-Type":"application/json"},
-                    json={"systemInstruction":{"parts":[{"text":system}]},"contents":contents})
-                if r.status_code==200:
-                    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-                last=f"{model} -> {r.status_code}: {r.text[:250]}"
-                logging.error(last)
-                if r.status_code not in (404,400): break
-        except Exception as e:
-            last=str(e); logging.exception(e); break
-    return f"⚠️ AI xato:\n{last}"
+    url=f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    try:
+        async with httpx.AsyncClient(timeout=60) as c:
+            r=await c.post(url,headers={"x-goog-api-key":GEMINI_API_KEY,"Content-Type":"application/json"},
+                json={"systemInstruction":{"parts":[{"text":system}]},"contents":contents})
+            r.raise_for_status(); d=r.json()
+            return d["candidates"][0]["content"]["parts"][0]["text"]
+    except Exception as e:
+        logging.exception(e); return "⚠️ AI hozir javob berolmadi. Birozdan keyin qayta urinib ko'r."
 
 router=Router()
 
 @router.message(CommandStart())
 async def start(message:Message,state:FSMContext):
-    if message.from_user.id in USERS:
+    await load_user(message.from_user.id)
+    if message.from_user.id in USERS and USERS[message.from_user.id].get("profile"):
         await message.answer("Qaytganingdan xursandman! 👇",reply_markup=menu()); return
     await state.set_state(S.onboarding); await state.update_data(answers={},idx=0)
     await message.answer("Assalomu alaykum! 🎓 Men AI English Mentor-man.\nSenga individual reja tuzishim uchun 10 ta savol beraman.")
@@ -130,6 +222,7 @@ async def mentor_chat(message:Message,state:FSMContext):
     await message.bot.send_chat_action(message.chat.id,"typing")
     ans=await gemini(system,message.text,u["history"])
     u["history"]+=[("user",message.text),("model",ans)]; u["xp"]+=2
+    await persist(message.from_user.id,message.from_user.username,message.from_user.full_name,[("user",message.text),("model",ans)])
     await message.answer(ans)
 
 @router.message(F.text=="✍️ Writing Assistant")
@@ -145,7 +238,7 @@ async def writing_check(message:Message,state:FSMContext):
 @router.message(F.text=="🧠 Vocabulary Trainer")
 async def vocab(message:Message):
     w=random.sample(WORDS,5); u=USERS.get(message.from_user.id)
-    if u: u["words"]+=5; u["xp"]+=5
+    if u: u["words"]+=5; u["xp"]+=5; await persist(message.from_user.id)
     text="🧠 Bugungi 5 ta so'z:\n\n"+"\n\n".join(f"**{a}** — {b}\n_{c}_" for a,b,c in w)
     await message.answer(text,parse_mode="Markdown")
 
@@ -157,7 +250,7 @@ async def grammar(message:Message):
 async def grammar_cb(cb:CallbackQuery):
     k=list(GRAMMAR)[int(cb.data.split(":")[1])]
     u=USERS.get(cb.from_user.id)
-    if u: u["lessons"]+=1; u["xp"]+=10
+    if u: u["lessons"]+=1; u["xp"]+=10; await persist(cb.from_user.id)
     await cb.message.answer(f"📚 {k}\n\n{GRAMMAR[k]}"); await cb.answer()
 
 @router.message(F.text=="📝 Daily Test")
@@ -175,12 +268,12 @@ async def test_cb(cb:CallbackQuery,state:FSMContext):
         await cb.message.answer(f"📝 {idx+1}/{len(TESTS)}\n\n{q}",reply_markup=kb(opts,"test"))
     else:
         await state.clear(); u=USERS.get(cb.from_user.id)
-        if u: u["tests"]+=1; u["xp"]+=score*5
+        if u: u["tests"]+=1; u["xp"]+=score*5; await persist(cb.from_user.id)
         await cb.message.answer(f"🏁 Natija: {score}/{len(TESTS)}",reply_markup=menu())
 
 @router.message(F.text=="📅 My Learning Plan")
 async def plan(message:Message):
-    p=profile(message.from_user.id); await message.bot.send_chat_action(message.chat.id,"typing")
+    await load_user(message.from_user.id); p=profile(message.from_user.id); await message.bot.send_chat_action(message.chat.id,"typing")
     ans=await gemini("Sen o'quv rejasi tuzuvchi mutaxassissan. O'zbekcha, qisqa va aniq yoz.",
         f"Darajam {p.get('level','A2')}, maqsadim {p.get('goal','muloqot')}, kuniga {p.get('time','30 daqiqa')} o'qiyman, muddat {p.get('deadline','3 oy')}. Menga 1 haftalik kunlik reja tuz: har kuni Grammar, Vocabulary, Speaking vazifasi bilan.")
     await message.answer("📅 "+ans)
@@ -196,7 +289,7 @@ async def speaking(message:Message):
 
 @router.message(F.text=="📊 My Progress")
 async def progress(message:Message):
-    u=USERS.get(message.from_user.id)
+    await load_user(message.from_user.id); u=USERS.get(message.from_user.id)
     if not u: await message.answer("Avval /start bos."); return
     p=u["profile"]
     await message.answer(f"📊 Progress\n\nDaraja: {p.get('level','-')}\nMaqsad: {p.get('goal','-')}\n⭐ XP: {u['xp']}\n🧠 So'zlar: {u['words']}\n📚 Darslar: {u['lessons']}\n📝 Testlar: {u['tests']}")
@@ -207,7 +300,7 @@ async def settings(message:Message):
 
 @router.callback_query(F.data=="reset")
 async def reset(cb:CallbackQuery,state:FSMContext):
-    USERS.pop(cb.from_user.id,None); await state.clear(); await cb.answer()
+    USERS.pop(cb.from_user.id,None); await delete_user_db(cb.from_user.id); await state.clear(); await cb.answer()
     await cb.message.answer("O'chirildi. /start bosib qaytadan boshlang.")
 
 @router.message()
@@ -217,6 +310,7 @@ async def fallback(message:Message):
 bot=Bot(BOT_TOKEN); dp=Dispatcher(storage=MemoryStorage()); dp.include_router(router)
 
 async def on_startup(app):
+    await db_init()
     url=os.environ.get("RENDER_EXTERNAL_URL")
     if url:
         await bot.set_webhook(f"{url}/webhook",drop_pending_updates=True)
