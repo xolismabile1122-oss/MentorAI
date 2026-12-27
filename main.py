@@ -66,15 +66,22 @@ async def gemini(system,prompt,history=None):
     for role,text in (history or [])[-10:]:
         contents.append({"role":role,"parts":[{"text":text}]})
     contents.append({"role":"user","parts":[{"text":prompt}]})
-    url=f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    try:
-        async with httpx.AsyncClient(timeout=60) as c:
-            r=await c.post(url,headers={"x-goog-api-key":GEMINI_API_KEY,"Content-Type":"application/json"},
-                json={"systemInstruction":{"parts":[{"text":system}]},"contents":contents})
-            r.raise_for_status(); d=r.json()
-            return d["candidates"][0]["content"]["parts"][0]["text"]
-    except Exception as e:
-        logging.exception(e); return "⚠️ AI hozir javob berolmadi. Birozdan keyin qayta urinib ko'r."
+    models=list(dict.fromkeys([GEMINI_MODEL,"gemini-2.5-flash","gemini-2.0-flash","gemini-flash-latest"]))
+    last=""
+    for model in models:
+        url=f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            async with httpx.AsyncClient(timeout=60) as c:
+                r=await c.post(url,headers={"x-goog-api-key":GEMINI_API_KEY,"Content-Type":"application/json"},
+                    json={"systemInstruction":{"parts":[{"text":system}]},"contents":contents})
+                if r.status_code==200:
+                    return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                last=f"{model} -> {r.status_code}: {r.text[:250]}"
+                logging.error(last)
+                if r.status_code not in (404,400): break
+        except Exception as e:
+            last=str(e); logging.exception(e); break
+    return f"⚠️ AI xato:\n{last}"
 
 router=Router()
 
